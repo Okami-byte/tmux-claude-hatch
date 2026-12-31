@@ -10,7 +10,7 @@
 # is what lets several Claudes in one project (same cwd, same session, different
 # windows) each get a row of their own.
 #
-#   Row: rank \t pane_id \t pid \t kind \t icon \t age \t loc \t path
+#   Row: rank \t pane_id \t pid \t kind \t icon \t age \t loc \t label \t path
 #   rank/pane_id/pid/kind are hidden from the display via fzf's --with-nth.
 set -uo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,14 +22,43 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # feeds the age column. The files are an internal Claude Code detail, so a missing
 # directory or a file caught mid-write fails this, and the caller asks the CLI.
 #
-#   Rec: pid \t status \t session-id \t cwd \t seen-at \t proc-start
+#   Rec: pid \t status \t session-id \t cwd \t seen-at \t proc-start \t label \t active-at
+#
+# A background session ("claude --bg", or one parked by the daemon) is split in
+# two: the interactive front end in the pane, whose own record goes quiet, and a
+# `kind: bg` record that does the work. The front end names it by `parkedJobId`,
+# so its status, label and transcript come from the bg record and its job file
+# (jobs/<id>/state.json: working / blocked / done, plus a one-line detail).
+#
+# status is busy, idle or waiting. A job that finished its turn `blocked` asked
+# you something, so it counts as waiting. active-at is the transcript's mtime,
+# filled for busy rows only; render() calls a busy agent with an old one stuck.
 session_recs() {
-  local files
-  files=("${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/sessions/*.json)
+  local base files jobs recs
+  base="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+  files=("$base"/sessions/*.json)
   [ -f "${files[0]}" ] || return 1
-  jq -r 'select(.kind == "interactive")
-    | ((.statusUpdatedAt // .updatedAt) as $t | if $t then ($t / 1000 | floor) else "" end) as $seen
-    | [.pid, .status, .sessionId, .cwd, $seen, .procStart] | @tsv' "${files[@]}" 2>/dev/null
+  jobs="$(jq -cn 'reduce inputs as $j ({};
+      . + {(input_filename | split("/") | .[-2]): {state: ($j.state // ""), detail: ($j.detail // "")}})' \
+    "$base"/jobs/*/state.json 2>/dev/null)" || jobs='{}'
+  [ -n "$jobs" ] || jobs='{}'
+  recs="$(jq -rs --argjson jobs "$jobs" '
+    (map(select(.kind == "bg" and .jobId != null)) | map({key: .jobId, value: .}) | from_entries) as $bg
+    | .[] | select(.kind == "interactive")
+    | (if .parkedJobId then $bg[.parkedJobId] else null end) as $b
+    | ($b // .) as $w
+    | ($jobs[($b.jobId // .jobId // "")] // {}) as $job
+    | (if $w.status == "waiting" or ($w.status != "busy" and $job.state == "blocked") then "waiting"
+       else $w.status end) as $status
+    | (($w.statusUpdatedAt // $w.updatedAt) as $t | if $t then ($t / 1000 | floor) else "" end) as $seen
+    | (($job.detail // "") | if . == "" then ($w.name // .name // "") else . end
+       | gsub("[\t\n\r]+"; " ") | if length > 60 then .[0:59] + "…" else . end) as $label
+    | [.pid, $status, $w.sessionId, .cwd, $seen, .procStart, $label] | @tsv' "${files[@]}" 2>/dev/null)" || return 1
+  printf '%s\n' "$recs" | while IFS=$'\t' read -r pid status sid cwd seen start label; do
+    active=''
+    [ "$status" = busy ] && active="$(claude_transcript_mtime "$sid")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$pid" "$status" "$sid" "$cwd" "$seen" "$start" "$label" "$active"
+  done
 }
 
 # cli_recs
@@ -77,6 +106,7 @@ render() {
     tmux list-panes -a -F $'T\t#{pane_tty}\t#{pane_id}\t#{session_name}\t#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null
     printf '%s\n' "$1" | sed $'s/^/A\t/'
   } | awk -F'\t' -v verify="$2" -v now="$(date +%s)" -v home="$HOME" \
+    -v stuck="$(get_tmux_option @claude_stuck_minutes '10')" \
     -v prefix="$(get_tmux_option @claude_session_prefix 'claude-')" '
     $1 == "P" { tty_of[$2] = $3; start[$2] = $4; next }
     $1 == "S" { start[$2] = $3; next }
@@ -92,10 +122,18 @@ render() {
       tty = tty_of[$2]
       if (tty == "" || !(tty in pane)) next   # this Claude is not running inside tmux
 
-      if      ($3 == "waiting") { icon = "\033[33m●\033[0m waiting"; rank = 0 }  # yellow - needs input
-      else if ($3 == "idle")    { icon = "\033[32m●\033[0m idle   "; rank = 1 }  # green  - done, your turn
-      else if ($3 == "busy")    { icon = "\033[31m●\033[0m working"; rank = 3 }  # red    - busy, leave it
-      else                      { icon = "\033[90m●\033[0m   ?    "; rank = 2 }  # grey   - unrecognised status
+      # busy with no transcript write for @claude_stuck_minutes: likely hung
+      # on a long command, or stuck in a loop.
+      st = $3
+      if (st == "busy" && $9 != "" && stuck > 0 && now - $9 >= stuck * 60) st = "stuck"
+
+      if      (st == "waiting") { icon = "\033[33m●\033[0m needs you"; rank = 0 }  # yellow  - asked you something
+      else if (st == "stuck")   { icon = "\033[35m●\033[0m stuck?   "; rank = 1 }  # magenta - busy but silent
+      else if (st == "idle")    { icon = "\033[32m●\033[0m done     "; rank = 2 }  # green   - done, your turn
+      else if (st == "busy")    { icon = "\033[31m●\033[0m working  "; rank = 4 }  # red     - busy, leave it
+      else                      { icon = "\033[90m●\033[0m   ?      "; rank = 3 }  # grey    - unrecognised status
+
+      label = $8
 
       secs = ($6 != "") ? now - $6 : 1e12   # unknown activity sorts last
       mins = int(secs / 60)
@@ -108,8 +146,8 @@ render() {
       path = $5
       if (index(path, home) == 1) path = "~" substr(path, length(home) + 1)
 
-      printf "%d\t%s\t%s\t%s\t%s\t%s\t%5s\t%s\t%s\n",
-        secs, rank, pane[tty], $2, kind, icon, age, loc[tty], path
+      printf "%d\t%s\t%s\t%s\t%s\t%s\t%5s\t%s\t%s\t%s\n",
+        secs, rank, pane[tty], $2, kind, icon, age, loc[tty], label, path
     }
     END { exit (bad || !live) }
   ' | sort -t$'\t' $sort_keys | cut -f2-
